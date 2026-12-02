@@ -1,0 +1,119 @@
+name: NT FFmpeg 7.1.6 LGPL Win64 candidate
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-ffmpeg.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install free cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 make nasm gnupg xz-utils
+      - name: Fetch signed official FFmpeg source and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/NT-FFmpeg-7.1.6-LGPL-Win64"
+          mkdir -p "$out/bin" "$out/source" "$out/evidence"
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          cd "$out/source"
+          curl --fail --location --retry 3 -O https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
+          curl --fail --location --retry 3 -O https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz.asc
+          curl --fail --location --retry 3 -O https://ffmpeg.org/ffmpeg-devel.asc
+          gpg --batch --import ffmpeg-devel.asc
+          gpg --batch --status-fd 1 --verify ffmpeg-7.1.6.tar.xz.asc ffmpeg-7.1.6.tar.xz 2>&1 | tee "$out/evidence/signature.txt"
+          grep -q '^\[GNUPG:\] VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8 ' "$out/evidence/signature.txt"
+          sha256sum ffmpeg-7.1.6.tar.xz > "$out/evidence/source.sha256"
+          tar -xJf ffmpeg-7.1.6.tar.xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/ffmpeg-7.1.6"
+          cat > "$out/source/build-configure.sh" <<'BUILD'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          ./configure --arch=x86_64 --target-os=mingw32 \
+            --cross-prefix=x86_64-w64-mingw32- --cc=x86_64-w64-mingw32-gcc-win32 \
+            --enable-cross-compile --disable-autodetect --disable-gpl --disable-version3 \
+            --disable-nonfree --disable-network --disable-everything --disable-doc \
+            --disable-debug --disable-ffplay --disable-ffprobe --disable-avdevice \
+            --enable-static --disable-shared --enable-ffmpeg --extra-ldflags=-static \
+            --enable-protocol=pipe --enable-demuxer=rawvideo --enable-muxer=rawvideo \
+            --enable-decoder=rawvideo --enable-encoder=rawvideo \
+            --enable-filter=colorkey,despill,format,scale,null,trim,buffer,buffersink,setpts
+          make -j2 ffmpeg.exe
+          BUILD
+          bash "$out/source/build-configure.sh" 2>&1 | tee "$out/evidence/build.log"
+          cp ffmpeg.exe "$out/bin/ffmpeg.exe"
+          cp LICENSE.md COPYING.LGPLv2.1 COPYING.LGPLv3 "$out/source/"
+          cp config.h config_components.h ffbuild/config.mak ffbuild/config.log "$out/evidence/"
+          x86_64-w64-mingw32-gcc-win32 -v > "$out/evidence/compiler.txt" 2>&1
+          dpkg-query -W > "$out/evidence/build-packages.txt"
+          x86_64-w64-mingw32-objdump -p ffmpeg.exe > "$out/evidence/pe-imports.txt"
+          (cd "$out/bin" && sha256sum ffmpeg.exe) > "$out/evidence/binary.sha256"
+          printf '%s\n' 'Experimental candidate. LGPL source obligations and toolchain notices still require review. Do not ship yet.' > "$out/READ-ME.txt"
+      - name: Save candidate and signed source
+        uses: actions/upload-artifact@v4
+        with:
+          name: NT-FFmpeg-7.1.6-LGPL-Win64
+          path: NT-FFmpeg-7.1.6-LGPL-Win64/
+          retention-days: 7
+          if-no-files-found: error
+  windows-test:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NT-FFmpeg-7.1.6-LGPL-Win64
+          path: candidate
+      - name: Check executable, license and six synthetic RGBA cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path candidate/bin/ffmpeg.exe).Path
+          $v = (& $exe -version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw 'version failed' }
+          $l = (& $exe -L 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw 'license query failed' }
+          $v | Set-Content FFmpeg-Version.txt
+          $l | Set-Content FFmpeg-License.txt
+          if ($v -notmatch 'ffmpeg version 7\.1\.6' -or $l -notmatch 'Lesser General Public License' -or $v -match '--enable-(gpl|nonfree|version3)') { throw 'Unexpected version or license' }
+          @'
+          import hashlib, json, subprocess, sys
+          from pathlib import Path
+          exe = str(Path(sys.argv[1]).resolve())
+          colors = [(30,30,32),(10,160,20),(15,35,180),(160,20,20)]
+          rows=[]
+          for r,g,b in colors:
+              raw=bytes(v for y in range(64) for x in range(64) for v in ((r,g,b,255) if x<16 or y<16 else ((r+x*3)%256,(g+y*5)%256,(b+x+y)%256,255)))
+              base=f'colorkey=0x{r:02x}{g:02x}{b:02x}:0.055:0.18'
+              filters=[base]+([base+',despill=type='+('green' if g>b else 'blue')] if max(g,b)-r>=25 else [])
+              for f in filters:
+                  args=['-v','error','-threads','1','-filter_threads','1','-f','rawvideo','-pix_fmt','rgba','-s','64x64','-i','pipe:0','-vf',f,'-frames:v','1','-f','rawvideo','-pix_fmt','rgba','-threads','1','pipe:1']
+                  p=subprocess.run([exe,*args],input=raw,capture_output=True,check=True,timeout=30)
+                  assert len(p.stdout)==len(raw)
+                  rows.append({'filter':f,'sha256':hashlib.sha256(p.stdout).hexdigest()})
+          expected=[{'filter': 'colorkey=0x1e1e20:0.055:0.18', 'sha256': '46dd5e8bc12978b5b64b3acffda0300837be18c5955ac40bcd1fb59d1c114585'}, {'filter': 'colorkey=0x0aa014:0.055:0.18', 'sha256': 'd48ba876e6166367f5b45c01d351e9a3d41dafee3b77b8bcaeb2a3cc2539b95a'}, {'filter': 'colorkey=0x0aa014:0.055:0.18,despill=type=green', 'sha256': '183e91da1f4a593f027f466f9dab72f527afde042c93af2b4b6d7a64c2d98265'}, {'filter': 'colorkey=0x0f23b4:0.055:0.18', 'sha256': 'd9101999f8cd2a2e319b6ca38ed7ad462562ff0c1921a75b77a1d22627d1cc65'}, {'filter': 'colorkey=0x0f23b4:0.055:0.18,despill=type=blue', 'sha256': 'e4a46c7a76e79ac42df3eba478674cb7461a2272b5a181011e09616c36df2fe4'}, {'filter': 'colorkey=0xa01414:0.055:0.18', 'sha256': '81b7cd93fd7a05e0c304fdc0fb7d35db4e7379d47b117813b2a3faa713339004'}]
+          report={"cases":rows,"baseline":expected,"pass":rows==expected}
+          Path("Windows-Synthetic-QA.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+          print(json.dumps(report,indent=2))
+          if rows!=expected: sys.exit(1)
+          '@ | Set-Content -Encoding utf8 smoke.py
+          python smoke.py $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic parity failed' }
+      - name: Save Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NT-FFmpeg-Windows-Synthetic-QA
+          path: |
+            FFmpeg-Version.txt
+            FFmpeg-License.txt
+            Windows-Synthetic-QA.json
+          retention-days: 7
